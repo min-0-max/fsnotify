@@ -24,6 +24,11 @@ type kqueue struct {
 	kq        int    // File descriptor (as returned by the kqueue() syscall).
 	closepipe [2]int // Pipe used for closing kq.
 	watches   *watches
+
+	// registerMu serializes addWatch and the table removal in remove. Without it, a registration by the reader and a
+	// registration by Add can both miss the same path and open it twice, and a descriptor closed before its table
+	// entry is dropped can be handed to a concurrent Add (github.com/fsnotify/fsnotify/issues/783, /795).
+	registerMu sync.Mutex
 }
 
 type (
@@ -312,14 +317,22 @@ func (w *kqueue) remove(name string, unwatchFiles bool) error {
 		return fmt.Errorf("%w: %s", ErrNonExistentWatch, name)
 	}
 
+	w.registerMu.Lock()
+	info, ok = w.watches.byPath(name)
+	if !ok {
+		w.registerMu.Unlock()
+		return fmt.Errorf("%w: %s", ErrNonExistentWatch, name)
+	}
 	err := w.register([]int{info.wd}, unix.EV_DELETE, 0)
 	if err != nil {
+		w.registerMu.Unlock()
 		return err
 	}
 
 	unix.Close(info.wd)
 
 	isDir := w.watches.remove(info.wd, name)
+	w.registerMu.Unlock()
 
 	// Find all watched paths that are in this directory that are not external.
 	if unwatchFiles && isDir {
@@ -353,18 +366,37 @@ func (w *kqueue) addWatch(name string, flags uint32, listDir bool) (string, erro
 		return "", ErrClosed
 	}
 
+	// The directory is walked after registerMu is released: watchDirectoryFiles registers each file through addWatch.
+	dirToWatch, name, err := w.registerWatch(name, flags, listDir)
+	if err != nil {
+		return "", err
+	}
+	if dirToWatch != "" {
+		if err := w.watchDirectoryFiles(dirToWatch); err != nil {
+			return "", err
+		}
+	}
+	return name, nil
+}
+
+// registerWatch adds the descriptor and the table entry of name under registerMu. It returns the directory whose files
+// the caller must watch, or "" when none, and the real path of name.
+func (w *kqueue) registerWatch(name string, flags uint32, listDir bool) (string, string, error) {
+	w.registerMu.Lock()
+	defer w.registerMu.Unlock()
+
 	name = filepath.Clean(name)
 
 	info, alreadyWatching := w.watches.byPath(name)
 	if !alreadyWatching {
 		fi, err := os.Lstat(name)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 
 		// Don't watch sockets or named pipes.
 		if (fi.Mode()&os.ModeSocket == os.ModeSocket) || (fi.Mode()&os.ModeNamedPipe == os.ModeNamedPipe) {
-			return "", nil
+			return "", "", nil
 		}
 
 		// Follow symlinks, but only for paths added with Add(), and not paths
@@ -372,7 +404,7 @@ func (w *kqueue) addWatch(name string, flags uint32, listDir bool) (string, erro
 		if !listDir && fi.Mode()&os.ModeSymlink == os.ModeSymlink {
 			link, err := os.Readlink(name)
 			if err != nil {
-				return "", err
+				return "", "", err
 			}
 			if !filepath.IsAbs(link) {
 				link = filepath.Join(filepath.Dir(name), link)
@@ -383,14 +415,14 @@ func (w *kqueue) addWatch(name string, flags uint32, listDir bool) (string, erro
 				// Add to watches so we don't get spurious Create events later
 				// on when we diff the directories.
 				w.watches.addLink(name, 0)
-				return link, nil
+				return "", link, nil
 			}
 
 			info.linkName = name
 			name = link
 			fi, err = os.Lstat(name)
 			if err != nil {
-				return "", err
+				return "", "", err
 			}
 		}
 
@@ -398,7 +430,7 @@ func (w *kqueue) addWatch(name string, flags uint32, listDir bool) (string, erro
 			return unix.Open(name, openMode, 0)
 		})
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		info.isDir = fi.IsDir()
 	}
@@ -406,7 +438,21 @@ func (w *kqueue) addWatch(name string, flags uint32, listDir bool) (string, erro
 	err := w.register([]int{info.wd}, unix.EV_ADD|unix.EV_CLEAR|unix.EV_ENABLE, flags)
 	if err != nil {
 		unix.Close(info.wd)
-		return "", err
+		return "", "", err
+	}
+
+	// A file unlinked between its open and this registration has no notification: its NOTE_DELETE was not registered.
+	// Its link count is then zero, so the descriptor is released and the path is reported as absent (issues/783, race 1).
+	if !alreadyWatching {
+		var st unix.Stat_t
+		if err := unix.Fstat(info.wd, &st); err != nil || st.Nlink == 0 {
+			if regErr := w.register([]int{info.wd}, unix.EV_DELETE, 0); regErr != nil && !errors.Is(regErr, unix.ENOENT) {
+				unix.Close(info.wd)
+				return "", "", regErr
+			}
+			unix.Close(info.wd)
+			return "", "", os.ErrNotExist
+		}
 	}
 
 	if !alreadyWatching {
@@ -419,7 +465,7 @@ func (w *kqueue) addWatch(name string, flags uint32, listDir bool) (string, erro
 		watchDir := (flags&unix.NOTE_WRITE) == unix.NOTE_WRITE &&
 			(!alreadyWatching || (info.dirFlags&unix.NOTE_WRITE) != unix.NOTE_WRITE)
 		if !w.watches.updateDirFlags(name, flags) {
-			return "", nil
+			return "", "", nil
 		}
 
 		if watchDir {
@@ -427,12 +473,10 @@ func (w *kqueue) addWatch(name string, flags uint32, listDir bool) (string, erro
 			if info.linkName != "" {
 				d = info.linkName
 			}
-			if err := w.watchDirectoryFiles(d); err != nil {
-				return "", err
-			}
+			return d, name, nil
 		}
 	}
-	return name, nil
+	return "", name, nil
 }
 
 // readEvents reads from kqueue and converts the received kevents into
@@ -662,6 +706,10 @@ func (w *kqueue) sendCreateIfNew(path string, fi os.FileInfo) error {
 
 	// Like watchDirectoryFiles, but without doing another ReadDir.
 	path, err := w.internalWatch(path, fi)
+	if errors.Is(err, os.ErrNotExist) {
+		// The file was unlinked before it was registered; the next change of the folder reports it again.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
