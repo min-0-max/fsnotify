@@ -140,3 +140,32 @@ func TestKqueueAddOfAFolderWithFilesReturns(t *testing.T) {
 		t.Fatalf("%d descriptors registered, want 4 (the folder and its three files)", n)
 	}
 }
+
+// A write made as soon as the Create of a new file arrives gives a Write: the file is registered before its Create is sent, so
+// the write cannot land between the Create and the registration.
+func TestKqueueAWriteAtTheCreateOfAFileGivesAWrite(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		dir := t.TempDir()
+		w, err := NewWatcher()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Add(dir); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, "file")
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !awaitEvent(t, w, file, Create, 5*time.Second) {
+			t.Fatalf("round %d: no Create for %s", i, file)
+		}
+		if err := os.WriteFile(file, []byte("written at the create"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !awaitEvent(t, w, file, Write, 2*time.Second) {
+			t.Fatalf("round %d: no Write for %s after a write at its Create", i, file)
+		}
+		w.Close()
+	}
+}

@@ -695,25 +695,30 @@ func (w *kqueue) dirChange(dir string) error {
 	return nil
 }
 
-// Send a create event if the file isn't already being tracked, and start
-// watching this file.
+// Start watching this file, and send a create event if the file isn't
+// already being tracked.
+//
+// The file is registered before its Create is sent: a reader that reads the
+// file at its Create and a write that follows the read then always give an
+// event, since the write lands after the registration. A file registered
+// after its Create lost a write made between the read and the registration.
 func (w *kqueue) sendCreateIfNew(path string, fi os.FileInfo) error {
-	if !w.watches.seenBefore(path) {
-		if !w.sendEvent(Event{Name: path, Op: Create}) {
-			return nil
-		}
-	}
+	isNew := !w.watches.seenBefore(path)
 
 	// Like watchDirectoryFiles, but without doing another ReadDir.
-	path, err := w.internalWatch(path, fi)
-	if errors.Is(err, os.ErrNotExist) {
-		// The file was unlinked before it was registered; the next change of the folder reports it again.
-		return nil
-	}
-	if err != nil {
+	watched, err := w.internalWatch(path, fi)
+	// A file unlinked before it was registered is still reported: a reader
+	// of the Create reads the folder without it.
+	gone := errors.Is(err, os.ErrNotExist)
+	if err != nil && !gone {
 		return err
 	}
-	w.watches.markSeen(path, true)
+	if !gone {
+		w.watches.markSeen(watched, true)
+	}
+	if isNew {
+		w.sendEvent(Event{Name: path, Op: Create})
+	}
 	return nil
 }
 
