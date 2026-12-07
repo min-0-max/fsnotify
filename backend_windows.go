@@ -392,32 +392,38 @@ func (w *readDirChangesW) addWatch(pathname string, flags uint64, bufsize int) e
 func (w *readDirChangesW) remWatch(pathname string) error {
 	pathname, recurse := recursivePath(pathname)
 
+	var watch *watch
 	dir, err := w.getDir(pathname)
-	if err != nil {
-		return err
+	if err == nil {
+		var ino *inode
+		ino, err = w.getIno(dir)
+		if err == nil {
+			w.mu.Lock()
+			watch = w.watches.get(ino)
+			w.mu.Unlock()
+			if err := windows.CloseHandle(ino.handle); err != nil {
+				w.sendError(os.NewSyscallError("CloseHandle", err))
+			}
+		}
 	}
-	ino, err := w.getIno(dir)
-	if err != nil {
-		return err
-	}
-
-	w.mu.Lock()
-	watch := w.watches.get(ino)
-	w.mu.Unlock()
 	if watch == nil {
-		windows.CloseHandle(ino.handle)
+		// ReadDirectoryChangesW reports no rename of the watched directory
+		// itself, and its handle keeps the directory open after a rename or a
+		// delete. The path then names no directory, or another one, so the
+		// watch is found by the path that it was added with.
+		dir, watch = w.watchByPath(pathname)
+	}
+	if watch == nil {
+		if err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrNonExistentWatch, pathname, err)
+		}
 		return fmt.Errorf("%w: %s", ErrNonExistentWatch, pathname)
 	}
 
 	if recurse && !watch.recurse {
-		windows.CloseHandle(ino.handle)
 		return fmt.Errorf("can't use \\... with non-recursive watch %q", pathname)
 	}
 
-	err = windows.CloseHandle(ino.handle)
-	if err != nil {
-		w.sendError(os.NewSyscallError("CloseHandle", err))
-	}
 	if pathname == dir {
 		w.mu.Lock()
 		mask := watch.mask
@@ -434,6 +440,26 @@ func (w *readDirChangesW) remWatch(pathname string) error {
 	}
 
 	return w.startRead(watch)
+}
+
+// watchByPath finds the watch of pathname by the path that it was added with:
+// the watch of the directory pathname, or the watch of the directory that holds
+// the watched name pathname. It returns the directory of the watch.
+func (w *readDirChangesW) watchByPath(pathname string) (string, *watch) {
+	dir, name := filepath.Dir(pathname), filepath.Base(pathname)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, index := range w.watches {
+		for _, watch := range index {
+			if watch.path == pathname && watch.mask != 0 {
+				return pathname, watch
+			}
+			if watch.path == dir && watch.names[name] != 0 {
+				return dir, watch
+			}
+		}
+	}
+	return "", nil
 }
 
 // Must run within the I/O thread.
