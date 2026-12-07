@@ -669,7 +669,11 @@ func (w *readDirChangesW) readEvents() {
 func (w *readDirChangesW) toWindowsFlags(mask uint64) uint32 {
 	var m uint32
 	if mask&sysFSMODIFY != 0 {
-		m |= windows.FILE_NOTIFY_CHANGE_LAST_WRITE
+		// The system detects a change of the last write time only when the
+		// file is written to the disk, so a write to a file that a handle
+		// keeps open gave no Write within seconds; the change of its size
+		// is reported at a write that extends the file.
+		m |= windows.FILE_NOTIFY_CHANGE_LAST_WRITE | windows.FILE_NOTIFY_CHANGE_SIZE
 	}
 	if mask&(sysFSMOVE|sysFSCREATE|sysFSDELETE) != 0 {
 		m |= windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_DIR_NAME
